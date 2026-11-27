@@ -1,0 +1,20 @@
+[Unit]
+Description=ROS 2 kairos_demo talker/listener
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/ros_ws/ros-demo-start.sh
+Restart=on-failure
+RestartSec=5
+# ROS writes logs/state under $ROS_HOME; keep them out of the read-only rootfs.
+StateDirectory=ros
+LogsDirectory=ros
+Environment=ROS_HOME=/var/lib/ros
+Environment=ROS_LOG_DIR=/var/log/ros
+Environment=PYTHONUNBUFFERED=1
+Environment=ROS_DOMAIN_ID=0
+
+[Install]
+WantedBy=multi-user.target

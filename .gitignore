@@ -1,0 +1,11 @@
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+build/
+
+# Secure Boot / TPM PCR signing keys: NEVER commit or send to docker build
+keys/
+
+# Python
+__pycache__/
+*.py[cod]
