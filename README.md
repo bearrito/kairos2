@@ -13,14 +13,29 @@ image (Ubuntu 24.04). The image can be built two ways from the same Dockerfile:
 | `ros2_ws/src/kairos_demo` | ament_python package: `talker` publishes `std_msgs/String` on `/chatter` every 1 s, `listener` logs it, `launch/demo.launch.py` starts both |
 | `Dockerfile` | Kairos OS image: Ubuntu 24.04 + ROS 2 Jazzy + workspace, finalized by `kairos-init` |
 | `docker/ros-demo.service` | systemd unit that runs the launch file on boot (enabled by default) |
-| `scripts/vm.sh` | local KVM VM for the install/upgrade test loop (standard or `--tb`) |
+| `scripts/` | every build, signing and verification step (see [Scripts](#scripts)); versions pinned in `scripts/config.sh` |
 | `keys/` | **gitignored.** Secure Boot + TPM PCR signing keys (see Trusted Boot) |
 | `build/` | **gitignored.** ISOs, upgrade tarballs, VM disks, TPM state |
 
 ## Host requirements
 Ubuntu 24.04 host with Docker (buildx), KVM (`/dev/kvm`, user in `kvm` group), `qemu-system-x86`,
-`ovmf`, and for Trusted Boot `swtpm`. Kairos tooling (`kairos-init`, AuroraBoot) runs as containers.
-Optional for inspection: `sbsigntools` (`sbverify`), `xorriso`.
+`ovmf`, and for Trusted Boot `swtpm`, plus `xorriso mtools sbsigntools` for `verify-uki-iso.sh`.
+Kairos tooling (`kairos-init`, AuroraBoot) runs as containers, pinned in `scripts/config.sh`.
+
+## Scripts
+Every artifact is produced by a script; nothing is built by hand.
+
+| Script | Produces | From |
+|---|---|---|
+| `build-image.sh [--tb] vX.Y.Z` | `kairos-ros2:vX.Y.Z` or `kairos-ros2-tb:vX.Y.Z` (Docker image) | Dockerfile |
+| `build-iso.sh vX.Y.Z` | `build/…-vX.Y.Z.iso` (standard installer) | `kairos-ros2:vX.Y.Z` |
+| `export-upgrade.sh vX.Y.Z` | `build/kairos-ros2-vX.Y.Z.tar` (+ `.sha256`) for `ocifile:` upgrades | `kairos-ros2:vX.Y.Z` |
+| `genkeys.sh` | `keys/` (refuses to overwrite existing keys) | – |
+| `build-uki.sh vX.Y.Z` | `build/tb/…-vX.Y.Z-uki.iso` (signed Trusted Boot installer) | `kairos-ros2-tb:vX.Y.Z` + `keys/` |
+| `verify-uki-iso.sh <iso>` | nothing (read-only checks) | a `-uki.iso` |
+| `vm.sh [--tb] install\|run\|reset` | `build/vm*/` (VM disk, UEFI vars, TPM state) | an ISO |
+
+Each script prints every docker command before running it (`+ docker …`).
 
 ## Local ROS development
 ```bash
@@ -46,13 +61,12 @@ ros2 launch kairos_demo demo.launch.py
 
 ### Build
 ```bash
-docker build -t kairos-ros2:v0.1.1 --build-arg VERSION=v0.1.1 .
+scripts/build-image.sh v0.1.1
 ```
 
 ### Install ISO
 ```bash
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $PWD/build:/output \
-  quay.io/kairos/auroraboot:v4.7.0 build-iso --output /output/ oci:kairos-ros2:v0.1.1
+scripts/build-iso.sh v0.1.1
 ```
 Produces `build/kairos-ubuntu-24.04-core-amd64-generic-<version>.iso`. No cloud-config is
 baked in (`/config.yaml` on the ISO is empty); all configuration is entered at install time.
@@ -85,7 +99,7 @@ ssh -p 2222 "$VMUSER@localhost"
 Kairos upgrades take the **image**, not an ISO. `ocifile:` is a documented upgrade source
 (alongside `oci:`, `dir:`, `file:`).
 ```bash
-docker save kairos-ros2:v0.1.1 -o build/kairos-ros2-v0.1.1.tar
+scripts/export-upgrade.sh v0.1.1
 scp -P 2222 build/kairos-ros2-v0.1.1.tar "$VMUSER@localhost:"      # trailing ':' = remote
 ssh -p 2222 "$VMUSER@localhost" "sudo kairos-agent upgrade --source ocifile:/home/$VMUSER/kairos-ros2-v0.1.1.tar"
 ssh -p 2222 "$VMUSER@localhost" sudo reboot
@@ -124,9 +138,7 @@ UKI. You can't upgrade between standard boot and Trusted Boot; switching means a
 
 ### Keys (do this once, guard forever)
 ```bash
-mkdir -p keys && chmod 700 keys
-docker run --rm -u "$(id -u):$(id -g)" -v $PWD/keys:/work/keys quay.io/kairos/auroraboot:v4.7.0 \
-  genkey --expiration-in-days 3650 -o /work/keys "bearrito.github.io"
+scripts/genkeys.sh      # org name and expiry (3650 days) are set in scripts/config.sh / the script
 ```
 | File | Role | Secret? |
 |---|---|---|
@@ -141,38 +153,27 @@ can only be reinstalled, never upgraded. Back up `keys/` outside this repo. It's
 
 ### Build the image
 ```bash
-docker build -t kairos-ros2-tb:v0.1.1 --build-arg VERSION=v0.1.1 --build-arg TRUSTED_BOOT=true .
+scripts/build-image.sh --tb v0.1.1
 ```
 `TRUSTED_BOOT` defaults to `false`, so the standard build is unchanged.
 
 ### Build the signed installer ISO
-Only the three public `.auth` files go in the `--public-keys` directory (it's what gets placed on
-the ISO); private keys are mounted as individual read-only files.
 ```bash
-mkdir -p build/tb/public-keys && cp keys/{PK,KEK,db}.auth build/tb/public-keys/
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-  -v $PWD/build/tb:/result \
-  -v $PWD/build/tb/public-keys:/public-keys:ro \
-  -v $PWD/keys/db.key:/signing/db.key:ro -v $PWD/keys/db.pem:/signing/db.pem:ro \
-  -v $PWD/keys/tpm2-pcr-private.pem:/signing/tpm2-pcr-private.pem:ro \
-  quay.io/kairos/auroraboot:v4.7.0 build-uki -t iso -d /result/ \
-  --public-keys /public-keys \
-  --tpm-pcr-private-key /signing/tpm2-pcr-private.pem \
-  --sb-key /signing/db.key --sb-cert /signing/db.pem \
-  docker:kairos-ros2-tb:v0.1.1
+scripts/build-uki.sh v0.1.1
 ```
+Only the three public `.auth` files go in the `--public-keys` directory (AuroraBoot places it on
+the ISO); the two private signing keys are mounted as individual read-only files. The header of
+`build-uki.sh` lists which key is used for what.
 Produces `build/tb/kairos-ubuntu-24.04-core-amd64-generic-<version>-uki.iso` (~1.1 GB; the UKI
 alone is ~1 GB, so give machines ≥ 8 GB RAM).
 
-Verify before booting it. The ISO's only file is `efiboot.img` (FAT); extract it with
-`xorriso -osirrox on -indev <iso> -extract /efiboot.img efiboot.img`, copy its files out with
-`mcopy -s` (mtools), then:
+Verify before booting it (needs `xorriso mtools sbsigntools`):
 ```bash
-sbverify --cert keys/db.pem EFI/BOOT/BOOTX64.EFI     # Signature verification OK
-sbverify --cert keys/db.pem EFI/kairos/norole.efi    # Signature verification OK
-ls loader/keys/auto/                                  # PK.auth KEK.auth db.auth only
-cat loader/loader.conf                                # secure-boot-enroll if-safe
+scripts/verify-uki-iso.sh build/tb/kairos-ubuntu-24.04-core-amd64-generic-v0.1.1-uki.iso
 ```
+It checks that every `.efi` verifies against `keys/db.pem`, that the only key files are
+`PK.auth`/`KEK.auth`/`db.auth`, that no PEM private key is present, and prints `loader.conf`
+(expect `secure-boot-enroll if-safe`).
 
 ### Key enrollment
 The ISO's systemd-boot uses `secure-boot-enroll if-safe`: it auto-enrolls `loader/keys/auto/*`
