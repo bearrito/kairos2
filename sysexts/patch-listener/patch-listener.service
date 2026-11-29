@@ -1,0 +1,19 @@
+[Unit]
+Description=ROS 2 patch_listener (delivered as a Kairos sysext)
+Wants=network-online.target
+After=network-online.target ros-demo.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/ros_ext/patch_listener/patch-listener-start.sh
+Restart=on-failure
+RestartSec=5
+StateDirectory=ros-patch-listener
+LogsDirectory=ros-patch-listener
+Environment=ROS_HOME=/var/lib/ros-patch-listener
+Environment=ROS_LOG_DIR=/var/log/ros-patch-listener
+Environment=PYTHONUNBUFFERED=1
+Environment=ROS_DOMAIN_ID=0
+
+[Install]
+WantedBy=multi-user.target
